@@ -675,10 +675,12 @@ end
 ratioThreshold = 0.8;  % Lowe (2004), as stated in the project report
 matchChunkSize = 256;  % Limit temporary distance-matrix memory use
 maxMatchesToDisplay = 300;
-saveMatchFigures = false; % Disabled by default to reduce runtime and disk I/O
+saveMatchFigures = true;  % Save the SIFT ratio-test correspondence visualization
 
 numPairs = max(0,numImages-1);
 matchResults = cell(numPairs,1);
+pairPreviewFolder = fullfile(datasetFolder,'Pairwise_Results');
+if ~exist(pairPreviewFolder,'dir'), mkdir(pairPreviewFolder); end
 
 fprintf('\n================ STAGE 10: FEATURE MATCHING ================\n');
 fprintf('Matching consecutive image pairs | Lowe ratio threshold = %.2f\n', ...
@@ -792,12 +794,12 @@ for pairIndex = 1:numPairs
                      'LineWidth',0.5);
             end
         end
-        title(sprintf('%s <-> %s | Mutual ratio-test matches: %d', ...
+        title(sprintf('%s <-> %s | Ratio-test matches: %d', ...
             files(imageA).name,files(imageB).name,size(pairMatches,1)), ...
             'Interpreter','none');
         hold off;
         figureFile=sprintf('SIFT_Matches_%02d_%02d.png',imageA,imageB);
-        saveas(fig,fullfile(datasetFolder,figureFile));
+        saveas(fig,fullfile(pairPreviewFolder,figureFile));
         close(fig);
         clear image1 image2 canvas;
         fprintf('  Match visualization saved: %s\n',figureFile);
@@ -953,6 +955,106 @@ for imageIndex = 2:numImages
         globalTransforms{imageIndex-1}*pairTransforms{imageIndex-1};
 end
 
+
+%% 11.5 Save original adjacent-image pairs and pairwise stitched previews
+% Each consecutive pair gets two outputs:
+% (1) original images side by side;
+% (2) cylindrical-projected, translated and distance-feathered pair panorama.
+% The complete multi-image panorama remains a separate output.
+
+pairPreviewFolder = fullfile(datasetFolder,'Pairwise_Results');
+if ~exist(pairPreviewFolder,'dir'), mkdir(pairPreviewFolder); end
+pairOriginalFiles = cell(numPairs,1);
+pairStitchedFiles = cell(numPairs,1);
+
+if validSequence
+    fprintf('\nSaving original-pair and pairwise-stitch previews...\n');
+    for pairIndex = 1:numPairs
+        rawA = imread(fullfile(datasetFolder,files(pairIndex).name));
+        rawB = imread(fullfile(datasetFolder,files(pairIndex+1).name));
+        if strcmpi(datasetName,'ESTU')
+            rawA=rot90(rawA,3); rawB=rot90(rawB,3);
+        end
+        rgbA=toRGBDouble(rawA); rgbB=toRGBDouble(rawB);
+        clear rawA rawB;
+
+        % Original two images, side by side.
+        hA0=size(rgbA,1); wA0=size(rgbA,2);
+        hB0=size(rgbB,1); wB0=size(rgbB,2);
+        originalCanvas=zeros(max(hA0,hB0),wA0+wB0,3,'single');
+        originalCanvas(1:hA0,1:wA0,:)=single(rgbA);
+        originalCanvas(1:hB0,wA0+1:wA0+wB0,:)=single(rgbB);
+        originalFile=sprintf('Pair_%02d_%02d_Originals.png',pairIndex,pairIndex+1);
+        imwrite(im2uint8(min(max(originalCanvas,0),1)), ...
+            fullfile(pairPreviewFolder,originalFile));
+        pairOriginalFiles{pairIndex}=fullfile(pairPreviewFolder,originalFile);
+        clear originalCanvas;
+
+        % Pairwise cylindrical projection and translation alignment.
+        [hA,wA,~]=size(rgbA); [hB,wB,~]=size(rgbB);
+        fA=cylindricalFocalRatio*wA; fB=cylindricalFocalRatio*wB;
+        cylA=cylindricalProjectRGB(single(rgbA),fA);
+        cylB=cylindricalProjectRGB(single(rgbB),fB);
+        maskA0=makeCylindricalValidMask(hA,wA,fA);
+        maskB0=makeCylindricalValidMask(hB,wB,fB);
+        t=pairTransforms{pairIndex}(1:2,3)';
+
+        minX=min(0,floor(t(1))); minY=min(0,floor(t(2)));
+        maxX=max(wA-1,ceil(t(1)+wB-1));
+        maxY=max(hA-1,ceil(t(2)+hB-1));
+        outW=maxX-minX+1; outH=maxY-minY+1;
+        canvasA=zeros(outH,outW,3,'single');
+        canvasB=zeros(outH,outW,3,'single');
+        validA=false(outH,outW); validB=false(outH,outW);
+
+        rowA=(1-minY):(hA-minY); colA=(1-minX):(wA-minX);
+        canvasA(rowA,colA,:)=cylA; validA(rowA,colA)=maskA0;
+
+        rowB=(floor(t(2))-minY+1):(floor(t(2))-minY+hB);
+        colB=(floor(t(1))-minX+1):(floor(t(1))-minX+wB);
+        [xx,yy]=meshgrid(double(colB)+minX-1,double(rowB)'+minY-1);
+        sx=xx-t(1); sy=yy-t(2);
+        inside=sx>=1 & sx<=wB & sy>=1 & sy<=hB;
+        rr=max(1,min(hB,round(sy))); cc=max(1,min(wB,round(sx)));
+        idx=sub2ind([hB,wB],rr,cc);
+        validWarp=inside & maskB0(idx);
+        warped=manualBilinearRGB(cylB,sx,sy,validWarp);
+        canvasB(rowB,colB,:)=warped; validB(rowB,colB)=validWarp;
+
+        % Distance-based feathering of the two aligned images.
+        distA=bwdist(~validA); distB=bwdist(~validB);
+        wa=single(distA); wb=single(distB);
+        denom=wa+wb+eps('single'); wa=wa./denom; wb=wb./denom;
+        onlyA=validA & ~validB; onlyB=validB & ~validA;
+        overlap=validA & validB;
+        pairPreview=zeros(outH,outW,3,'single');
+        for ch=1:3
+            a=canvasA(:,:,ch); b=canvasB(:,:,ch);
+            z=zeros(outH,outW,'single');
+            z(onlyA)=a(onlyA); z(onlyB)=b(onlyB);
+            z(overlap)=a(overlap).*wa(overlap)+b(overlap).*wb(overlap);
+            pairPreview(:,:,ch)=z;
+        end
+        unionMask=validA|validB;
+        [vr,vc]=find(unionMask);
+        if ~isempty(vr)
+            pairPreview=pairPreview(min(vr):max(vr),min(vc):max(vc),:);
+        end
+        stitchedFile=sprintf('Pair_%02d_%02d_Stitched.png',pairIndex,pairIndex+1);
+        imwrite(im2uint8(min(max(pairPreview,0),1)), ...
+            fullfile(pairPreviewFolder,stitchedFile));
+        pairStitchedFiles{pairIndex}=fullfile(pairPreviewFolder,stitchedFile);
+        fprintf('  Saved pair %d-%d previews.\n',pairIndex,pairIndex+1);
+
+        clear rgbA rgbB cylA cylB maskA0 maskB0 canvasA canvasB validA validB ...
+            xx yy sx sy inside rr cc idx validWarp warped distA distB wa wb ...
+            denom onlyA onlyB overlap pairPreview unionMask;
+    end
+else
+    warning('Pairwise previews were skipped because at least one adjacent alignment failed.');
+end
+
+
 panoramaMask=false(0,0); panoMinX=NaN; panoMinY=NaN;
 if validSequence
     % Traditional sequential panorama compositing.  The incoming images
@@ -1094,7 +1196,7 @@ if saveResults
         'contrastThreshold','edgeThreshold','ratioThreshold','ransacIterations', ...
         'ransacThreshold','minInliers','cylindricalFocalRatio','pairTransforms', ...
         'pairInlierMasks','globalTransforms','panoramaMask','panoMinX','panoMinY', ...
-        'panoramaFile','-v7.3');
+        'panoramaFile','pairOriginalFiles','pairStitchedFiles','-v7.3');
     fprintf('Results saved to: %s\n',resultFile);
 end
 fprintf('\nFinished. Cylindrical projection + SIFT + Lowe ratio matching + 2D translation RANSAC + distance-based feathering.\n');
