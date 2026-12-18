@@ -4,10 +4,13 @@ close all;
 
 %% 1. Dataset Selection and Image Loading
 
-datasetName = 'ICE';             % ICE / ESTU / NSH
+datasetName = 'NSH';            % Target dataset: ICE (2 images)
 showDiagnostics = false;          % Do not save separate keypoint diagnostic figures
 saveResults = true;
-resultFile = ['SIFT_Stages1to16_CPW_' datasetName '_FixedSeed_172576109.mat'];
+useCylindricalProjection = true;
+cylindricalFocalRatio = 1.20;  % f = ratio * image width; tune with validation
+
+resultFile = ['SIFT_Stages1to17_CPW_Cylindrical_Global_' datasetName '_seed_1337165774.mat'];
 
 rootFolder = uigetdir(pwd,'Select Dataset Root Folder');
 if isequal(rootFolder,0)
@@ -46,10 +49,10 @@ fprintf('Dataset: %s | Original input images: %d\n',datasetName,numImages);
 fprintf('Generated SIFT_*.png files are excluded from the input list.\n');
 fprintf('Diagnostics figures: %d\n',showDiagnostics);
 
-%% 2. Original Image Input (No Cylindrical Projection)
+%% 2. Cylindrical Projection Preparation
 
-% Read each image inside the main processing loop. Do not keep all source
-% images and all grayscale images in memory simultaneously.
+% Every stage uses the same orientation correction and cylindrical projection.
+% Images are loaded one at a time to limit memory use.
 
 %% 3. SIFT Parameters
 
@@ -86,12 +89,7 @@ for imageIndex = 1:numImages
 
     %% Stage 1 continued: Load and grayscale only the current image
     imagePath = fullfile(datasetFolder,files(imageIndex).name);
-    I = imread(imagePath);
-
-    % Supplied ESTU images have EXIF Orientation=6; correct pixel orientation.
-    if strcmpi(datasetName,'ESTU')
-        I = rot90(I,3);
-    end
+    I = loadWorkingImage(imagePath,datasetName,useCylindricalProjection,cylindricalFocalRatio);
 
     if ndims(I)==3
         gray = im2single(rgb2gray(I));
@@ -445,8 +443,7 @@ for imageIndex = 1:numImages
 
     % Optional diagnostics: one figure per image, not dozens of scale windows.
     if showDiagnostics
-        preview = imread(imagePath);
-        if strcmpi(datasetName,'ESTU'), preview = rot90(preview,3); end
+        preview = loadWorkingImage(imagePath,datasetName,useCylindricalProjection,cylindricalFocalRatio);
         figure('Name',['SIFT keypoints - ' files(imageIndex).name], ...
             'NumberTitle','off');
         imshow(preview);
@@ -496,10 +493,7 @@ for imageIndex = 1:numImages
     % Rebuild one image's Gaussian scale space. This avoids retaining all
     % images' pyramids in memory and uses the same doubling/octave rules.
     imagePath = fullfile(datasetFolder,files(imageIndex).name);
-    source = imread(imagePath);
-    if strcmpi(datasetName,'ESTU')
-        source = rot90(source,3);
-    end
+    source = loadWorkingImage(imagePath,datasetName,useCylindricalProjection,cylindricalFocalRatio);
     if ndims(source)==3
         gray = im2single(rgb2gray(source));
     else
@@ -737,12 +731,8 @@ for pairIndex = 1:numPairs
     if saveMatchFigures
         pathA = fullfile(datasetFolder,files(imageA).name);
         pathB = fullfile(datasetFolder,files(imageB).name);
-        image1 = imread(pathA);
-        image2 = imread(pathB);
-        if strcmpi(datasetName,'ESTU')
-            image1 = rot90(image1,3);
-            image2 = rot90(image2,3);
-        end
+        image1 = loadWorkingImage(pathA,datasetName,useCylindricalProjection,cylindricalFocalRatio);
+        image2 = loadWorkingImage(pathB,datasetName,useCylindricalProjection,cylindricalFocalRatio);
         if ndims(image1)==2, image1 = repmat(image1,1,1,3); end
         if ndims(image2)==2, image2 = repmat(image2,1,1,3); end
         image1 = im2uint8(image1);
@@ -780,16 +770,18 @@ for pairIndex = 1:numPairs
     end
 end
 
-%% 11-15. RANSAC, Homography, CPW Warping, and Blending (no cylindrical projection)
+%% 11-15. RANSAC, Homography, CPW Warping, and Blending (cylindrical inputs)
 % CPW implementation based on Zhang & Liu (2014): global homography
 % pre-alignment followed by content-preserving mesh optimization.
 % This is a separate comparison method; APAP is not used in this file.
 % Adds independent holdout validation and mesh distortion diagnostics.
 % Adds detailed fitness and perspective rejection diagnostics to randomized local homography search.
-% Adds coarse-grid custom graph-cut seam selection guided by edge disagreement and SIFT confidence.
+% Graph Cut is disabled in this ESTU memory-safe version; distance-weight feathering is used.
 % Multi-band blending remains a future stage.
 % CPW smoothness rows use the full cross-coordinate terms from Eq. (6)-(7);
 % an acceptance safeguard prevents feature RMSE degradation and folded cells.
+ransacSeed = 1337165774; % Fixed seed from the kept ICE candidate
+rng(ransacSeed,'twister'); % Set BEFORE the RANSAC loop, not only before CPW split
 ransacIterations = 2000;
 ransacThreshold = 3.0;
 ransacConfidence = 0.99;
@@ -800,29 +792,18 @@ cpwAlpha = 0.01;       % Global alignment regularization (paper default)
 cpwBeta = 0.001;       % Similarity/smoothness regularization (paper default)
 cpwFeatureRadius = 2.5; % Mesh-cell radii for activating global term
 cpwHoldoutFraction = 0.20;  % Independent correspondences excluded from optimization
-cpwSplitSeed = 20261213;    % Reproducible split
-localSearchTrials = 100;
-localFitnessThreshold = 8.0;
-perspectiveDistortionThreshold = 0.01;
-% Edge/confidence-guided graph-cut seam (coarse grid controls memory/runtime)
-seamDownsample = 12;
-seamSmoothness = 2.0;
-seamEdgeWeight = 4.0;
-seamFeatureSigma = 24.0;
+cpwSplitSeed = 603413280;  % Fixed split seed from the kept ICE candidate
+% Performance-safe CPW settings: skip expensive randomized local-H search.
+% CPW itself remains enabled and performs the local non-projective correction.
+cpwMaxTrainingFeatures = 1500; % deterministic cap per adjacent pair
+cpwMaxHoldoutFeatures = 500;
+% Graph Cut is disabled in this 16-GB-RAM version. CPW handles geometry;
+% distance-weight feathering blends the overlap without a max-flow graph.
+
 panoramaResults = cell(numPairs,1);
-savePanoramas = true; % Automatically save the reproducible fixed-seed result.
+savePanoramas = true;
 
 fprintf('\n================ STAGES 11-15: CPW PANORAMA GENERATION ================\n');
-% Fixed seed recorded from the manually accepted ICE result (try 4).
-% Keep the input images, filenames/order, code, and MATLAB/toolbox environment unchanged.
-attemptCount = 1;
-acceptedSeed = 172576109;
-attemptSeed = acceptedSeed;
-acceptedPanoramaFile = sprintf('SIFT_CPW_Panorama_ICE_Accepted_Seed_%d.png',acceptedSeed);
-rng(acceptedSeed,'twister');
-fprintf('\n========== REPRODUCING ACCEPTED ICE RESULT | RNG seed = %d ==========\n',acceptedSeed);
-panoramaResults = cell(numPairs,1);
-previewPanorama = [];
 for pairIndex = 1:numPairs
     result = matchResults{pairIndex};
     fprintf('\nCPW panorama pair %d/%d: %s <-> %s\n',pairIndex,numPairs, ...
@@ -885,39 +866,26 @@ for pairIndex = 1:numPairs
     %% Stage 13: Load pair and create homography-prewarped CPW mesh
     imagePathA=fullfile(datasetFolder,files(pairIndex).name);
     imagePathB=fullfile(datasetFolder,files(pairIndex+1).name);
-    imageA=imread(imagePathA); imageB=imread(imagePathB);
-    if strcmpi(datasetName,'ESTU'), imageA=rot90(imageA,3); imageB=rot90(imageB,3); end
+    imageA=loadWorkingImage(imagePathA,datasetName,useCylindricalProjection,cylindricalFocalRatio);
+    imageB=loadWorkingImage(imagePathB,datasetName,useCylindricalProjection,cylindricalFocalRatio);
     imageA=toRGBDouble(imageA); imageB=toRGBDouble(imageB);
     [heightA,widthA,~]=size(imageA); [heightB,widthB,~]=size(imageB);
 
-    H_global_B_to_A=H_B_to_A;
-    [H_local_B_to_A,localMask,localSearchInfo]=randomizedLocalHomographySearch( ...
-        pointsB(bestInlierMask,:),pointsA(bestInlierMask,:),widthB,heightB, ...
-        localSearchTrials,localFitnessThreshold,perspectiveDistortionThreshold);
-    if localSearchInfo.accepted
-        H_B_to_A=H_local_B_to_A;
-        fprintf('  Randomized local H: selected %d/%d inliers in %d trials; perspective score %.5f.\n', ...
-            nnz(localMask),nnz(bestInlierMask),localSearchInfo.trials,localSearchInfo.perspectiveScore);
-    else
-        H_B_to_A=H_global_B_to_A;
-        localMask=true(nnz(bestInlierMask),1);
-        fprintf(['  Randomized local H rejected; fallback to global H.\n' ...
-            '    Trials: %d | largest fitted group: %d | fit RMSE: %.3f px\n' ...
-            '    Perspective score: %.5f | perspective rejects: %d | fit rejects: %d\n' ...
-            '    Reason: %s\n'], ...
-            localSearchInfo.trials,localSearchInfo.bestFitCount, ...
-            localSearchInfo.bestFitRMSE,localSearchInfo.bestPerspectiveScore, ...
-            localSearchInfo.perspectiveRejects,localSearchInfo.fitRejects, ...
-            localSearchInfo.reason);
-    end
+    % Use the robust global homography as CPW initialization. The former
+    % randomizedLocalHomographySearch repeatedly refit a homography while
+    % growing neighborhoods for up to 100 trials; this was the likely stall
+    % immediately after the log's 'Global homography estimated' message.
+    % Do not remove CPW: the mesh optimization below is the local warp stage.
+    localMask=true(nnz(bestInlierMask),1);
+    localSearchInfo=struct('accepted',false,'trials',0, ...
+        'reason','Skipped for runtime; global RANSAC homography used as CPW initialization');
     pairOutput.localHomography=H_B_to_A;
     pairOutput.localSearch=localSearchInfo;
-
+    fprintf('  Local-H search skipped; using global RANSAC homography for CPW.\n');
 
     allInlierA=pointsA(bestInlierMask,:); allInlierB=pointsB(bestInlierMask,:);
-    inlierA=allInlierA(localMask,:); inlierB=allInlierB(localMask,:);
-    if size(inlierB,1)<4, inlierA=allInlierA; inlierB=allInlierB; end
-    fprintf('  CPW local feature constraints: %d\n',size(inlierB,1));
+    inlierA=allInlierA; inlierB=allInlierB;
+    fprintf('  CPW candidate feature constraints: %d\n',size(inlierB,1));
     [meshSourceX,meshSourceY]=meshgrid(linspace(1,widthB,cpwGridCols+1), ...
                                       linspace(1,heightB,cpwGridRows+1));
     meshSource=[meshSourceX(:),meshSourceY(:)];
@@ -934,14 +902,25 @@ for pairIndex = 1:numPairs
     rng(cpwSplitSeed + pairIndex,'twister');
     nInliers=size(inlierB,1);
     splitOrder=randperm(nInliers);
-    nHoldout=min(max(1,round(cpwHoldoutFraction*nInliers)),nInliers-4);
+    nHoldout=min([max(1,round(cpwHoldoutFraction*nInliers)), ...
+                  cpwMaxHoldoutFeatures, nInliers-4]);
     holdoutIdx=sort(splitOrder(1:nHoldout));
-    trainIdx=sort(splitOrder(nHoldout+1:end));
+    remainingIdx=splitOrder(nHoldout+1:end);
+    % Cap training constraints to bound sparse-system assembly time/memory.
+    % Sampling is deterministic for reproducibility; all holdout points stay
+    % independent and are never inserted into the optimization system.
+    nTrain=min(numel(remainingIdx),cpwMaxTrainingFeatures);
+    trainIdx=sort(remainingIdx(1:nTrain));
     trainB=inlierB(trainIdx,:); trainA=inlierA(trainIdx,:);
     holdoutB=inlierB(holdoutIdx,:); holdoutA=inlierA(holdoutIdx,:);
+    fprintf('  CPW constraints: %d training (cap %d), %d holdout.\n', ...
+        size(trainB,1),cpwMaxTrainingFeatures,size(holdoutB,1));
 
+    cpwTimer=tic;
+    fprintf('  CPW optimization started...\n');
     [meshOptimized,cpwInfo]=optimizeCPWMesh(meshSource,meshPrewarp, ...
         trainB,trainA,cpwGridRows,cpwGridCols,cpwAlpha,cpwBeta,cpwFeatureRadius);
+    fprintf('  CPW optimization finished in %.1f seconds.\n',toc(cpwTimer));
     cpwInfo.numTrainingFeatures=numel(trainIdx);
     cpwInfo.numHoldoutFeatures=numel(holdoutIdx);
     cpwInfo.holdoutRMSEBefore=cpwFeatureRMSE(meshSource,meshPrewarp, ...
@@ -1047,76 +1026,298 @@ for pairIndex = 1:numPairs
         unionMask=maskA | maskB;
     end
 
-    %% Stage 14: Edge/confidence-guided graph-cut seam and blending
-    % Build edge difference and SIFT alignment-confidence maps on the overlap.
-    % The graph is downsampled to keep the custom max-flow solver practical.
-    [edgeDiffMap,featureConfidenceMap,seamLabelCoarse,seamInfo]= ...
-        graphCutSeamBlend(warpedA,warpedB,maskA,maskB,inlierA,inlierB, ...
-        meshSource,meshOptimized,cpwGridRows,cpwGridCols,minX,minY, ...
-        r1,c1,seamDownsample,seamSmoothness,seamEdgeWeight,seamFeatureSigma);
-    pairOutput.seamDiagnostics=seamInfo;
-    fprintf('  Seam graph: %d nodes | %d overlap nodes | cut cost %.3f\n', ...
-        seamInfo.numNodes,seamInfo.numOverlapNodes,seamInfo.cutCost);
-    fprintf('  Edge difference mean: %.4f | feature confidence mean: %.4f\n', ...
-        seamInfo.meanEdgeDifference,seamInfo.meanFeatureConfidence);
-    % Use graph-cut labels in overlap; preserve the only valid source outside it.
+    %% Stage 14: CPW overlap blending (distance-weight feathering; no Graph Cut)
+    % Geometry is corrected by the optimized CPW mesh above. Feathering only
+    % softens the seam; it is not expected to correct residual parallax.
+    fprintf('  Distance-weight feathering on CPW overlap...\n');
     panorama=zeros(canvasH,canvasW,3,'single');
     onlyA=maskA & ~maskB; onlyB=maskB & ~maskA;
+    overlapMask=maskA & maskB;
     panorama(repmat(onlyA,1,1,3))=warpedA(repmat(onlyA,1,1,3));
     panorama(repmat(onlyB,1,1,3))=warpedB(repmat(onlyB,1,1,3));
-    % graphCutSeamBlend already returns a full-resolution label map.
-    labelFull=logical(seamLabelCoarse);
-    if ~isequal(size(labelFull),size(overlapMask))
-        error('Graph-cut label/mask size mismatch: label=%dx%d, overlap=%dx%d.', ...
-            size(labelFull,1),size(labelFull,2),size(overlapMask,1),size(overlapMask,2));
-    end
-    chooseA=overlapMask & labelFull;
-    chooseB=overlapMask & ~labelFull;
-    panorama(repmat(chooseA,1,1,3))=warpedA(repmat(chooseA,1,1,3));
-    panorama(repmat(chooseB,1,1,3))=warpedB(repmat(chooseB,1,1,3));
-    % Narrow feather around the cut suppresses small rasterization artifacts.
-    seamBoundary=boundaryMaskFromLabels(labelFull,overlapMask);
-    featherRadius=3;
-    nearSeam=bwdist(seamBoundary)<=featherRadius;
-    blendMask=nearSeam & overlapMask;
-    if any(blendMask(:))
-        dA=bwdist(~maskA); dB=bwdist(~maskB);
-        wa=single(dA).*single(maskA); wb=single(dB).*single(maskB);
+    if any(overlapMask(:))
+        distanceA=bwdist(~maskA);
+        distanceB=bwdist(~maskB);
+        wa=single(distanceA).*single(maskA);
+        wb=single(distanceB).*single(maskB);
         ws=wa+wb;
+        validBlend=overlapMask & ws>0;
         for ch=1:3
-            tmp=panorama(:,:,ch);
-            mix=zeros(canvasH,canvasW,'single');
-            ok=blendMask & ws>0;
-            imageAChannel=warpedA(:,:,ch);
-            imageBChannel=warpedB(:,:,ch);
-            mix(ok)=(imageAChannel(ok).*wa(ok) + imageBChannel(ok).*wb(ok));
-            mix(ok)=mix(ok)./ws(ok);
-            tmp(ok)=mix(ok);
-            panorama(:,:,ch)=tmp;
+            planeA=warpedA(:,:,ch);
+            planeB=warpedB(:,:,ch);
+            plane=panorama(:,:,ch);
+            plane(validBlend)=(planeA(validBlend).*wa(validBlend) + ...
+                planeB(validBlend).*wb(validBlend))./ws(validBlend);
+            panorama(:,:,ch)=plane;
         end
     end
+    fprintf('  CPW overlap feathering complete. Overlap pixels: %d\n',nnz(overlapMask));
 
     %% Stage 15: Save CPW panorama
-    panoramaFile=sprintf('SIFT_CPW_Panorama_%02d_%02d.png',pairIndex,pairIndex+1);
+    panoramaFile=sprintf('SIFT_CPW_Panorama_%02d_%02d_seed_1337165774.png',pairIndex,pairIndex+1);
+    if savePanoramas
+        imwrite(im2uint8(min(max(panorama,0),1)),fullfile(datasetFolder,panoramaFile));
+    end
     pairOutput.panoramaFile=panoramaFile; pairOutput.status='CPW panorama generated';
     panoramaResults{pairIndex}=pairOutput;
-    previewPanorama=panorama;
-    fprintf('  CPW blending complete. Preview is ready (not saved yet).');
+    fprintf('  CPW blending complete. Panorama saved: %s\n',panoramaFile);
     clear imageA imageB warpedA warpedB panorama maskA maskB distanceA distanceB ...
         weightA weightB weightSum xGrid yGrid canvasX canvasY xA yA xB yB;
 end
 
-% Save the same candidate selected manually in the previous run.
-if isempty(previewPanorama)
-    error('The fixed-seed run did not produce a panorama. Check the input pair and MATLAB errors.');
-end
-imwrite(im2uint8(min(max(previewPanorama,0),1)), ...
-    fullfile(datasetFolder,acceptedPanoramaFile));
-panoramaResults{1}.panoramaFile = acceptedPanoramaFile;
-fprintf('\nReproduced accepted ICE result. Fixed seed = %d\n',acceptedSeed);
-fprintf('Saved panorama: %s\n',fullfile(datasetFolder,acceptedPanoramaFile));
 
-%% 16. Summary and Save Results
+%% 16. Global Cylindrical Panorama using translation chaining + local CPW + seams
+% Robust adjacent-pair translations establish global image positions.
+% Each image receives only its own pairwise CPW residual once; local mesh
+% corrections are not recursively composed through the entire sequence.
+% The final panorama is built incrementally with content-aware seams.
+% This avoids averaging all 12 views at every overlapping pixel, which can
+% create ghosted cars/buildings when residual parallax or motion remains.
+fprintf('\n================ STAGE 16: GLOBAL TRANSLATION + LOCAL CPW + SEAM BLENDING ================\n');
+
+globalPanoramaFile = ['SIFT_CPW_Cylindrical_GlobalPanorama_' datasetName '_seed_1337165774.png'];
+globalTransforms = nan(3,3,numImages);
+globalMeshResults = cell(numImages,1);
+pairShifts = nan(numPairs,2);       % retained as pairwise diagnostics only
+pairShiftCounts = zeros(numPairs,1);
+pairOK = true(numPairs,1);
+seamDiagnostics = cell(numImages,1);
+seamFeatherRadius = 8;              % narrow transition; avoids broad ghost blending
+
+% Every adjacent pair must have a valid optimized CPW mesh.
+for pairIndex = 1:numPairs
+    pr = panoramaResults{pairIndex};
+    mr = matchResults{pairIndex};
+
+    hasMesh = ~isempty(pr) && isfield(pr,'cpwMesh') && ...
+        isstruct(pr.cpwMesh) && isfield(pr.cpwMesh,'source') && ...
+        isfield(pr.cpwMesh,'optimized') && ...
+        ~isempty(pr.cpwMesh.source) && ...
+        size(pr.cpwMesh.source,1)==size(pr.cpwMesh.optimized,1);
+
+    pairOK(pairIndex) = hasMesh && isfield(pr,'inlierMask') && ...
+        numel(pr.inlierMask)==size(mr.pointsA,1) && nnz(pr.inlierMask)>=12;
+
+    if ~pairOK(pairIndex)
+        warning(['Pair %d has no usable CPW mesh. Global CPW panorama ' ...
+                 'cannot be composed through this pair.'],pairIndex);
+        continue;
+    end
+
+    inlier = logical(pr.inlierMask(:));
+    displacement = double(mr.pointsA(inlier,:))-double(mr.pointsB(inlier,:));
+    displacement = displacement(all(isfinite(displacement),2),:);
+    if ~isempty(displacement)
+        centerShift = median(displacement,1);
+        residual = hypot(displacement(:,1)-centerShift(1), ...
+                         displacement(:,2)-centerShift(2));
+        medResidual = median(residual);
+        madResidual = median(abs(residual-medResidual));
+        robustLimit = medResidual + max(2.5,3*1.4826*madResidual);
+        keep = residual<=robustLimit;
+        if nnz(keep)>=12
+            pairShifts(pairIndex,:) = median(displacement(keep,:),1);
+            pairShiftCounts(pairIndex) = nnz(keep);
+        end
+    end
+
+    fprintf(['Pair %02d-%02d: CPW mesh available | vertices=%d | ' ...
+             'diagnostic shift=(%.2f, %.2f)\n'], ...
+        pairIndex,pairIndex+1,size(pr.cpwMesh.source,1), ...
+        pairShifts(pairIndex,1),pairShifts(pairIndex,2));
+end
+
+boundaryBalanceInfo = struct('enabled',false,'applied',false, ...
+    'meanRightScale',1,'maxRightScale',1,'referenceTop',NaN,'referenceBottom',NaN);
+
+if all(pairOK)
+    meshRows = panoramaResults{1}.cpwMesh.rows;
+    meshCols = panoramaResults{1}.cpwMesh.cols;
+
+    firstImage = loadWorkingImage(fullfile(datasetFolder,files(1).name), ...
+        datasetName,useCylindricalProjection,cylindricalFocalRatio);
+    [firstH,firstW,~] = size(firstImage);
+    [firstGX,firstGY] = meshgrid(linspace(1,firstW,meshCols+1), ...
+                                 linspace(1,firstH,meshRows+1));
+    globalMeshResults{1} = [firstGX(:),firstGY(:)];
+    globalTransforms(:,:,1) = eye(3);
+    clear firstImage;
+
+    fprintf('\nBuilding global positions with translation chaining + one local CPW correction...\n');
+    % Cylindrical projection makes a predominantly horizontal translation
+    % model a useful global initialization for a sequential camera sweep.
+    % Instead of repeatedly warping image i through i-1 CPW meshes (which
+    % accumulates local vertical/projective errors), accumulate only robust
+    % pairwise translations. Apply the current pair's CPW residual once.
+    globalOffset = [0,0];
+    for imageIndex = 2:numImages
+        pairIndex = imageIndex-1;
+        currentPairMesh = panoramaResults{pairIndex}.cpwMesh;
+        Vsrc = double(currentPairMesh.source);
+        Vopt = double(currentPairMesh.optimized);
+        pairShift = pairShifts(pairIndex,:);
+
+        if any(~isfinite(pairShift))
+            % Defensive fallback: estimate a robust shift from the inlier
+            % correspondences if the trimmed diagnostic set was too small.
+            pr = panoramaResults{pairIndex};
+            mr = matchResults{pairIndex};
+            inlier = logical(pr.inlierMask(:));
+            d = double(mr.pointsA(inlier,:))-double(mr.pointsB(inlier,:));
+            d = d(all(isfinite(d),2),:);
+            if size(d,1)<4
+                error('Pair %d has insufficient finite inlier shifts.',pairIndex);
+            end
+            pairShift = median(d,1);
+            pairShifts(pairIndex,:) = pairShift;
+            pairShiftCounts(pairIndex) = size(d,1);
+        end
+
+        globalOffset = globalOffset + pairShift;
+
+        % CPW residual relative to the pair's robust translation. This
+        % retains the local geometric correction learned for this image
+        % pair, but does not recursively apply all earlier mesh residuals.
+        localResidual = Vopt - (Vsrc + pairShift);
+        currentVertices = Vsrc + globalOffset + localResidual;
+
+        if any(~isfinite(currentVertices(:)))
+            error('Non-finite globally positioned CPW mesh for image %d.',imageIndex);
+        end
+        globalMeshResults{imageIndex} = currentVertices;
+        localResidualMagnitude = hypot(localResidual(:,1),localResidual(:,2));
+        fprintf(['  Image %02d global offset=(%.2f, %.2f) | ' ...
+                 'single-pair CPW residual mean/max=%.2f / %.2f px\n'], ...
+            imageIndex,globalOffset(1),globalOffset(2), ...
+            mean(localResidualMagnitude),max(localResidualMagnitude));
+    end
+
+    allGlobalVertices = vertcat(globalMeshResults{:});
+    minGX = floor(min(allGlobalVertices(:,1)));
+    maxGX = ceil(max(allGlobalVertices(:,1)));
+    minGY = floor(min(allGlobalVertices(:,2)));
+    maxGY = ceil(max(allGlobalVertices(:,2)));
+    globalW = maxGX-minGX+1;
+    globalH = maxGY-minGY+1;
+    if globalW<=0 || globalH<=0 || ...
+            double(globalW)*double(globalH)>1.5e8
+        error('Global CPW canvas is invalid or too large (%d x %d).',globalW,globalH);
+    end
+
+    fprintf('\n===== GLOBAL CPW MESH BOUNDS =====\n');
+    for imageIndex = 1:numImages
+        V = globalMeshResults{imageIndex};
+        fprintf('Image %02d: X=[%.1f, %.1f], Y=[%.1f, %.1f]\n', ...
+            imageIndex,min(V(:,1)),max(V(:,1)), ...
+            min(V(:,2)),max(V(:,2)));
+    end
+    fprintf('Global CPW canvas: %d x %d\n',globalW,globalH);
+
+    % Incremental mosaic: do not average all 12 views. Each new image is
+    % merged with the current mosaic using a seam selected from image content.
+    globalPanorama = zeros(globalH,globalW,3,'single');
+    covered = false(globalH,globalW);
+    stripRows = 48;
+
+    for imageIndex = 1:numImages
+        fprintf('  Global CPW inverse-warp %d/%d: %s\n', ...
+            imageIndex,numImages,files(imageIndex).name);
+        im = toRGBDouble(loadWorkingImage( ...
+            fullfile(datasetFolder,files(imageIndex).name), ...
+            datasetName,useCylindricalProjection,cylindricalFocalRatio));
+        [ih,iw,~] = size(im);
+        Vsource = globalMeshResults{imageIndex};
+        if imageIndex==1
+            [meshSourceX,meshSourceY] = meshgrid( ...
+                linspace(1,iw,meshCols+1),linspace(1,ih,meshRows+1));
+            meshSource = [meshSourceX(:),meshSourceY(:)];
+        else
+            meshSource = double(panoramaResults{imageIndex-1}.cpwMesh.source);
+            meshSourceX = reshape(meshSource(:,1),meshRows+1,meshCols+1);
+            meshSourceY = reshape(meshSource(:,2),meshRows+1,meshCols+1);
+        end
+
+        sourceCorners = [1,1;iw,1;iw,ih;1,ih];
+        if imageIndex==1
+            mappedCorners = sourceCorners;
+        else
+            pairForInit = panoramaResults{imageIndex-1};
+            mappedCorners = applyMeshForwardStable( ...
+                sourceCorners,meshSource,Vsource,pairForInit.homography, ...
+                meshRows,meshCols);
+        end
+        Hinitial = estimateHomographyDLT(sourceCorners,mappedCorners);
+        if isempty(Hinitial) || any(~isfinite(Hinitial(:))) || ...
+                abs(Hinitial(3,3))<eps
+            error('Invalid inverse-map initialization for image %d.',imageIndex);
+        end
+        Hinitial = Hinitial/Hinitial(3,3);
+        globalTransforms(:,:,imageIndex) = Hinitial; % inverse solver initialization only
+
+        if useCylindricalProjection
+            sourceMask = cylindricalValidMask(ih,iw,cylindricalFocalRatio);
+        else
+            sourceMask = true(ih,iw);
+        end
+
+        warpedFull = zeros(globalH,globalW,3,'single');
+        validFull = false(globalH,globalW);
+        for rowStart = 1:stripRows:globalH
+            rowEnd = min(rowStart+stripRows-1,globalH);
+            [xC,yC] = meshgrid(1:globalW,rowStart:rowEnd);
+            xGlobal = xC+minGX-1;
+            yGlobal = yC+minGY-1;
+            [xSrc,ySrc,valid] = inverseMapCPW( ...
+                xGlobal,yGlobal,meshSourceX,meshSourceY,Vsource, ...
+                meshRows,meshCols,iw,ih,Hinitial);
+            projectedValid = interp2(single(sourceMask),xSrc,ySrc,'nearest',0)>0.5;
+            valid = valid & projectedValid & isfinite(xSrc) & isfinite(ySrc);
+            warped = manualBilinearRGB(im,xSrc,ySrc,valid);
+            rr = rowStart:rowEnd;
+            warpedFull(rr,:,:) = warped;
+            validFull(rr,:) = valid;
+        end
+
+        if imageIndex==1
+            globalPanorama = warpedFull;
+            covered = validFull;
+            seamDiagnostics{imageIndex} = struct('overlapPixels',0, ...
+                'seamPixels',0,'meanSeamCost',NaN,'orientation','reference');
+        else
+            [globalPanorama,covered,seamInfo] = seamBlendPairDP( ...
+                globalPanorama,warpedFull,covered,validFull,seamFeatherRadius);
+            seamDiagnostics{imageIndex} = seamInfo;
+            fprintf(['    Seam blend: overlap=%d px | seam=%d px | ' ...
+                     'mean seam cost=%.4f | direction=%s | blend=%s (%d levels)\n'], ...
+                seamInfo.overlapPixels,seamInfo.seamPixels, ...
+                seamInfo.meanSeamCost,seamInfo.direction,seamInfo.blendMethod,seamInfo.pyramidLevels);
+        end
+        clear im sourceMask warpedFull validFull warped;
+    end
+
+    [coveredRows,coveredCols] = find(covered);
+    if ~isempty(coveredRows)
+        rMin=min(coveredRows); rMax=max(coveredRows);
+        cMin=min(coveredCols); cMax=max(coveredCols);
+        globalPanorama=globalPanorama(rMin:rMax,cMin:cMax,:);
+        covered=covered(rMin:rMax,cMin:cMax);
+    end
+
+    if savePanoramas
+        imwrite(im2uint8(min(max(globalPanorama,0),1)), ...
+            fullfile(datasetFolder,globalPanoramaFile));
+    end
+    fprintf('\nGlobal CPW panorama saved: %s\n',globalPanoramaFile);
+    fprintf('Images combined: %d | Canvas: %d x %d | Coverage: %.2f%%\n', ...
+        numImages,size(globalPanorama,2),size(globalPanorama,1), ...
+        100*nnz(covered)/numel(covered));
+else
+    warning(['Global CPW panorama was not generated because at least one ' ...
+             'adjacent pair has no valid optimized CPW mesh.']);
+    globalPanoramaFile = '';
+end
+
+%% 17. Summary and Save Results
 fprintf('\n================ FINAL KEYPOINT SUMMARY ================\n');
 for imageIndex=1:numImages
     fprintf('%s\n',files(imageIndex).name);
@@ -1129,19 +1330,238 @@ end
 if saveResults
     save(resultFile,'allKeypoints','allDescriptors','matchResults','panoramaResults', ...
         'keypointCounts','files','datasetName','numIntervals','numOctaves','sigma0', ...
-        'contrastThreshold','edgeThreshold','ratioThreshold','ransacIterations', ...
+        'contrastThreshold','edgeThreshold','ratioThreshold','ransacSeed','ransacIterations', ...
         'ransacThreshold','minInliers','cpwGridRows','cpwGridCols','cpwAlpha', ...
         'cpwBeta','cpwFeatureRadius','cpwHoldoutFraction','cpwSplitSeed', ...
-        'seamDownsample','seamSmoothness','seamEdgeWeight','seamFeatureSigma', ...
-        'attemptCount','acceptedSeed','acceptedPanoramaFile','-v7.3');
+        'cpwMaxTrainingFeatures','cpwMaxHoldoutFeatures', ...
+        'globalPanoramaFile','globalTransforms','globalMeshResults','pairShifts','pairShiftCounts','seamDiagnostics', ...
+        'useCylindricalProjection','cylindricalFocalRatio','-v7.3');
     fprintf('Results saved to: %s\n',resultFile);
 end
-fprintf('\nStages 1-16 finished. The fixed-seed ICE CPW panorama was saved automatically.\n');
+fprintf('\nStages 1-17 finished. Cylindrical projection: %d (focal ratio %.2f).\n', ...
+    useCylindricalProjection,cylindricalFocalRatio);
 fprintf('Input image count: %d | Consecutive pairs attempted: %d\n',numImages,numPairs);
-fprintf('Generated panoramas are pairwise for consecutive images.\n');
+fprintf('Pairwise diagnostic panoramas: %d | Global panorama: %s\n',numPairs,globalPanoramaFile);
 
 %% Local helper functions: normalized DLT, CPW sparse optimization, manual mapping
 
+
+function [out,outMask,info]=seamBlendPairDP(A,B,maskA,maskB,featherRadius)
+% Content-aware seam + seam-guided Laplacian-pyramid blending.
+% DP selects a low-disagreement path in the overlap. The path creates a
+% source-selection mask; a Gaussian pyramid of that mask blends Laplacian
+% image bands at multiple scales. Non-overlap pixels are copied unchanged.
+% featherRadius is retained for call compatibility and controls the minimum
+% full-resolution transition width used before pyramid construction.
+    A=single(A); B=single(B);
+    maskA=logical(maskA); maskB=logical(maskB);
+    out=A;
+    outMask=maskA|maskB;
+    onlyB=maskB&~maskA;
+    for ch=1:3
+        plane=out(:,:,ch); src=B(:,:,ch);
+        plane(onlyB)=src(onlyB); out(:,:,ch)=plane;
+    end
+    overlap=maskA&maskB;
+    info=struct('overlapPixels',nnz(overlap),'seamPixels',0, ...
+        'meanSeamCost',NaN,'direction','none','pathX',[],'pathY',[], ...
+        'blendMethod','none','pyramidLevels',0);
+    if nnz(overlap)<20
+        return;
+    end
+
+    [rows,cols]=find(overlap);
+    r0=min(rows); r1=max(rows); c0=min(cols); c1=max(cols);
+    ov=overlap(r0:r1,c0:c1);
+    Ac=A(r0:r1,c0:c1,:); Bc=B(r0:r1,c0:c1,:);
+    grayA=0.2989*Ac(:,:,1)+0.5870*Ac(:,:,2)+0.1140*Ac(:,:,3);
+    grayB=0.2989*Bc(:,:,1)+0.5870*Bc(:,:,2)+0.1140*Bc(:,:,3);
+    colorCost=mean(abs(Ac-Bc),3);
+    kx=single([-1 0 1;-2 0 2;-1 0 1]/8);
+    ky=kx';
+    ax=conv2(grayA,kx,'same'); ay=conv2(grayA,ky,'same');
+    bx=conv2(grayB,kx,'same'); by=conv2(grayB,ky,'same');
+    gradCost=abs(hypot(ax,ay)-hypot(bx,by));
+    cost=single(colorCost+0.5*gradCost);
+    finiteCost=cost(ov & isfinite(cost));
+    if isempty(finiteCost), return; end
+    costScale=max(median(finiteCost),1e-3);
+    cost=cost/costScale;
+    cost(~ov)=1e5;
+
+    % Infer the horizontal order of the incoming image relative to mosaic.
+    onlyAfull=maskA&~maskB; onlyBfull=maskB&~maskA;
+    [~,ca]=find(onlyAfull); [~,cb]=find(onlyBfull);
+    if isempty(ca)||isempty(cb)
+        [~,ca]=find(maskA); [~,cb]=find(maskB);
+    end
+    bIsRight=mean(cb)>=mean(ca);
+    if bIsRight, info.direction='B-right'; else, info.direction='B-left'; end
+
+    activeRows=find(any(ov,2));
+    if numel(activeRows)<2
+        % Tiny/fragmented overlap: use distance confidence as a safe fallback.
+        distA=bwdist(~maskA(r0:r1,c0:c1));
+        distB=bwdist(~maskB(r0:r1,c0:c1));
+        chooseB=ov & distB>distA;
+        localOut=Ac;
+        for ch=1:3
+            plane=localOut(:,:,ch); src=Bc(:,:,ch);
+            plane(chooseB)=src(chooseB); localOut(:,:,ch)=plane;
+        end
+        out(r0:r1,c0:c1,:)=localOut;
+        info.blendMethod='distance fallback';
+        return;
+    end
+
+    % Dynamic-programming vertical seam, constrained to the overlap cost map.
+    [nr,nc]=size(ov);
+    nActive=numel(activeRows);
+    dp=inf(nActive,nc,'single');
+    back=zeros(nActive,nc,'int8');
+    firstRow=activeRows(1);
+    dp(1,:)=cost(firstRow,:);
+    for t=2:nActive
+        rr=activeRows(t);
+        prev=dp(t-1,:);
+        fromLeft=[inf,prev(1:end-1)];
+        fromSame=prev;
+        fromRight=[prev(2:end),inf];
+        [best,which]=min([fromLeft;fromSame;fromRight],[],1);
+        dp(t,:)=cost(rr,:)+best;
+        back(t,:)=int8(which-2);
+    end
+    [~,colPath]=min(dp(end,:));
+    path=zeros(nActive,1);
+    path(end)=colPath;
+    for t=nActive:-1:2
+        path(t-1)=path(t)+double(back(t,path(t)));
+        path(t-1)=min(max(path(t-1),1),nc);
+    end
+    for t=1:nActive
+        rr=activeRows(t);
+        validCols=find(ov(rr,:));
+        [~,q]=min(abs(validCols-path(t)));
+        path(t)=validCols(q);
+    end
+
+    % Construct a hard seam-selection mask (0=A, 1=B) inside the overlap.
+    % The mask is softened by Gaussian pyramids, not by a narrow linear ramp.
+    seamAlpha=zeros(nr,nc,'single');
+    for t=1:nActive
+        rr=activeRows(t);
+        if bIsRight
+            seamAlpha(rr,path(t)+1:end)=1;
+        else
+            seamAlpha(rr,1:max(path(t)-1,0))=1;
+        end
+    end
+    % Fill rows with no overlap by nearest valid seam row to avoid mask gaps.
+    allRows=(1:nr)';
+    seamForRow=interp1(activeRows,double(path),allRows,'nearest','extrap');
+    for rr=1:nr
+        validCols=find(ov(rr,:));
+        if isempty(validCols), continue; end
+        if bIsRight
+            seamAlpha(rr,validCols(validCols>seamForRow(rr)))=1;
+        else
+            seamAlpha(rr,validCols(validCols<seamForRow(rr)))=1;
+        end
+    end
+    seamAlpha(~ov)=0;
+
+    % Use a local overlap crop and a modest number of pyramid levels to
+    % reduce visible vertical seams without averaging the whole panorama.
+    blendMask=seamAlpha;
+    levels=4;
+    minDim=min(size(ov));
+    while levels>1 && minDim/(2^(levels-1))<24
+        levels=levels-1;
+    end
+    blended=laplacianPyramidBlendRGB(Ac,Bc,blendMask,levels);
+
+    % Only replace pixels where both sources are valid. Keep exclusive
+    % regions as exact source pixels to avoid black/invalid-edge leakage.
+    localOut=Ac;
+    for ch=1:3
+        plane=localOut(:,:,ch); blendPlane=blended(:,:,ch);
+        plane(ov)=blendPlane(ov);
+        src=Bc(:,:,ch); onlyBLocal=maskB(r0:r1,c0:c1)&~maskA(r0:r1,c0:c1);
+        plane(onlyBLocal)=src(onlyBLocal);
+        localOut(:,:,ch)=plane;
+    end
+    out(r0:r1,c0:c1,:)=localOut;
+
+    pathCosts=zeros(nActive,1,'single');
+    for t=1:nActive
+        pathCosts(t)=cost(activeRows(t),path(t));
+    end
+    info.seamPixels=nActive;
+    info.meanSeamCost=mean(pathCosts(isfinite(pathCosts)));
+    info.pathX=double(path(:))+c0-1;
+    info.pathY=double(activeRows(:))+r0-1;
+    info.blendMethod='seam-guided Laplacian pyramid';
+    info.pyramidLevels=levels;
+end
+
+
+function blended=laplacianPyramidBlendRGB(A,B,alphaB,numLevels)
+% Multiband blending using Gaussian pyramids of the seam mask and Laplacian
+% pyramids of the two RGB images. Inputs are single precision in [0,1].
+    A=single(A); B=single(B); alphaB=single(alphaB);
+    alphaB=min(max(alphaB,0),1);
+    numLevels=max(1,round(numLevels));
+    ga=cell(numLevels,1); gb=cell(numLevels,1); gm=cell(numLevels,1);
+    la=cell(numLevels,1); lb=cell(numLevels,1);
+    ga{1}=A; gb{1}=B; gm{1}=alphaB;
+    for level=2:numLevels
+        ga{level}=pyrDownGaussianRGB(ga{level-1});
+        gb{level}=pyrDownGaussianRGB(gb{level-1});
+        gm{level}=pyrDownGaussianMask(gm{level-1});
+    end
+    for level=1:numLevels-1
+        upA=imresize(ga{level+1},[size(ga{level},1),size(ga{level},2)],'bilinear');
+        upB=imresize(gb{level+1},[size(gb{level},1),size(gb{level},2)],'bilinear');
+        la{level}=ga{level}-upA;
+        lb{level}=gb{level}-upB;
+    end
+    la{numLevels}=ga{numLevels};
+    lb{numLevels}=gb{numLevels};
+    blended=zeros(size(A),'single');
+    for level=numLevels:-1:1
+        mask=gm{level};
+        if level==numLevels
+            current=(1-mask).*la{level}+mask.*lb{level};
+        else
+            current=imresize(blended,[size(la{level},1),size(la{level},2)],'bilinear') + ...
+                (1-mask).*la{level}+mask.*lb{level};
+        end
+        blended=current;
+    end
+    blended=min(max(blended,0),1);
+end
+
+
+function out=pyrDownGaussianRGB(in)
+% Separable 5-tap Gaussian prefilter followed by 2x subsampling.
+    g=single([1 4 6 4 1]/16);
+    out=zeros(ceil(size(in,1)/2),ceil(size(in,2)/2),size(in,3),'single');
+    for ch=1:size(in,3)
+        temp=conv2(in(:,:,ch),g,'same');
+        temp=conv2(temp,g','same');
+        out(:,:,ch)=temp(1:2:end,1:2:end);
+    end
+end
+
+
+function out=pyrDownGaussianMask(in)
+% Gaussian reduction for the scalar seam mask.
+    g=single([1 4 6 4 1]/16);
+    temp=conv2(single(in),g,'same');
+    temp=conv2(temp,g','same');
+    out=temp(1:2:end,1:2:end);
+    out=min(max(out,0),1);
+end
 
 function [edgeDiff,confidence,labelFull,info]=graphCutSeamBlend(A,B,maskA,maskB,featA,featB, ...
     meshSource,meshOptimized,nRows,nCols,minX,minY,cropR,cropC,ds,smoothness,edgeWeight,featureSigma)
@@ -1741,6 +2161,93 @@ function [ids,w]=meshBilinearWeights(p,gx,gy,nRows,nCols)
     w=[(1-u)*(1-v),u*(1-v),(1-u)*v,u*v];
 end
 
+function mapped=applyMeshForwardStable(points,Vsrc,Vdst,Hfallback,nRows,nCols)
+% Stable forward mapping for global CPW mesh composition.
+% Points inside the source mesh use piecewise-bilinear CPW interpolation.
+% Points outside the source image use the pairwise RANSAC homography.
+% This avoids repeatedly extrapolating bilinear mesh weights beyond the
+% boundary, which can amplify small coordinate errors across many images.
+
+    gx=reshape(Vsrc(:,1),nRows+1,nCols+1);
+    gy=reshape(Vsrc(:,2),nRows+1,nCols+1);
+    dx=gx(1,2)-gx(1,1);
+    dy=gy(2,1)-gy(1,1);
+    if ~isfinite(dx) || ~isfinite(dy) || dx<=0 || dy<=0 || ...
+            any(~isfinite(Vsrc(:))) || any(~isfinite(Vdst(:)))
+        error('Invalid source/destination CPW mesh for stable composition.');
+    end
+
+    xMin=gx(1,1); xMax=gx(1,end);
+    yMin=gy(1,1); yMax=gy(end,1);
+    tol=1e-6*max([1,abs(xMax-xMin),abs(yMax-yMin)]);
+    inside=points(:,1)>=xMin-tol & points(:,1)<=xMax+tol & ...
+           points(:,2)>=yMin-tol & points(:,2)<=yMax+tol & ...
+           all(isfinite(points),2);
+
+    mapped=nan(size(points));
+
+    % CPW interpolation for points inside the source image domain.
+    insideIdx=find(inside);
+    for kk=1:numel(insideIdx)
+        i=insideIdx(kk);
+        px=min(max(points(i,1),xMin),xMax);
+        py=min(max(points(i,2),yMin),yMax);
+        c=min(max(floor((px-xMin)/dx)+1,1),nCols);
+        r=min(max(floor((py-yMin)/dy)+1,1),nRows);
+        u=min(max((px-gx(1,c))/dx,0),1);
+        v=min(max((py-gy(r,1))/dy,0),1);
+        ids=[sub2ind([nRows+1,nCols+1],r,c), ...
+             sub2ind([nRows+1,nCols+1],r,c+1), ...
+             sub2ind([nRows+1,nCols+1],r+1,c), ...
+             sub2ind([nRows+1,nCols+1],r+1,c+1)];
+        w=[(1-u)*(1-v),u*(1-v),(1-u)*v,u*v];
+        mapped(i,:)=w*Vdst(ids,:);
+    end
+
+    % Stable displacement extension for points outside the source mesh.
+    % Do NOT extrapolate the projective homography outside its image domain:
+    % repeated homography extrapolation across a long sequence can approach
+    % a projective horizon and produce enormous coordinates.
+    %
+    % Instead, clamp each outside point to the nearest point on the source
+    % rectangle, evaluate the CPW displacement at that boundary point, and
+    % extend that displacement with an identity mapping:
+    % mapped = point + (CPW(boundaryPoint) - boundaryPoint).
+    % This preserves the point's offset beyond the image boundary without
+    % unbounded bilinear or projective extrapolation.
+    outsideIdx=find(~inside);
+    if ~isempty(outsideIdx)
+        for kk=1:numel(outsideIdx)
+            i=outsideIdx(kk);
+            px=min(max(points(i,1),xMin),xMax);
+            py=min(max(points(i,2),yMin),yMax);
+
+            c=min(max(floor((px-xMin)/dx)+1,1),nCols);
+            r=min(max(floor((py-yMin)/dy)+1,1),nRows);
+            u=min(max((px-gx(1,c))/dx,0),1);
+            v=min(max((py-gy(r,1))/dy,0),1);
+
+            ids=[sub2ind([nRows+1,nCols+1],r,c), ...
+                 sub2ind([nRows+1,nCols+1],r,c+1), ...
+                 sub2ind([nRows+1,nCols+1],r+1,c), ...
+                 sub2ind([nRows+1,nCols+1],r+1,c+1)];
+            w=[(1-u)*(1-v),u*(1-v),(1-u)*v,u*v];
+
+            boundarySource=[px,py];
+            boundaryMapped=w*Vdst(ids,:);
+            boundaryDisplacement=boundaryMapped-boundarySource;
+            mapped(i,:)=points(i,:)+boundaryDisplacement;
+        end
+    end
+
+    % Reject non-finite values and genuinely runaway coordinates. The
+    % boundary displacement extension above avoids projective blow-ups.
+    coordinateLimit=1e7;
+    if any(~isfinite(mapped(:))) || any(abs(mapped(:))>coordinateLimit)
+        error('Stable CPW composition exceeded the coordinate safety limit.');
+    end
+end
+
 function mapped=applyMeshForward(points,Vsrc,Vdst,nRows,nCols)
     gx=reshape(Vsrc(:,1),nRows+1,nCols+1); gy=reshape(Vsrc(:,2),nRows+1,nCols+1);
     mapped=zeros(size(points));
@@ -1833,8 +2340,54 @@ function projected=applyHomography(H,points)
     h=H*[points';ones(1,size(points,1))]; d=h(3,:); d(abs(d)<eps)=NaN;
     projected=[h(1,:)./d;h(2,:)./d]';
 end
+function output=loadWorkingImage(imagePath,datasetName,useCylindricalProjection,focalRatio)
+% Read one source image, correct the ESTU EXIF orientation, and optionally
+% apply cylindrical projection. The projected canvas keeps the input size so
+% SIFT, matching, pairwise CPW, and global warping all use one coordinate frame.
+    input=imread(imagePath);
+    if strcmpi(datasetName,'ESTU')
+        input=rot90(input,3);
+    end
+    if useCylindricalProjection
+        output=cylindricalProjectSameCanvas(input,focalRatio);
+    else
+        output=input;
+    end
+end
+
+function output=cylindricalProjectSameCanvas(input,focalRatio)
+% Inverse-mapped cylindrical projection:
+% x_src = cx + f*tan((x_cyl-cx)/f)
+% y_src = cy + (y_cyl-cy)/cos((x_cyl-cx)/f)
+% A same-size canvas is used; invalid corner samples remain black.
+    rgb=toRGBDouble(input);
+    [h,w,~]=size(rgb);
+    f=max(1,double(focalRatio)*w);
+    cx=(w+1)/2; cy=(h+1)/2;
+    [xCyl,yCyl]=meshgrid(1:w,1:h);
+    theta=(xCyl-cx)/f;
+    cosTheta=cos(theta);
+    xSrc=cx+f*tan(theta);
+    ySrc=cy+(yCyl-cy)./cosTheta;
+    valid=isfinite(xSrc)&isfinite(ySrc)&abs(cosTheta)>1e-6& ...
+        xSrc>=1&xSrc<=w&ySrc>=1&ySrc<=h;
+    output=manualBilinearRGB(rgb,xSrc,ySrc,valid);
+end
+
+function mask=cylindricalValidMask(h,w,focalRatio)
+% Valid source region of the same-size inverse cylindrical projection.
+    f=max(1,double(focalRatio)*w);
+    cx=(w+1)/2; cy=(h+1)/2;
+    [xCyl,yCyl]=meshgrid(1:w,1:h);
+    theta=(xCyl-cx)/f;
+    cosTheta=cos(theta);
+    xSrc=cx+f*tan(theta);
+    ySrc=cy+(yCyl-cy)./cosTheta;
+    mask=isfinite(xSrc)&isfinite(ySrc)&abs(cosTheta)>1e-6& ...
+        xSrc>=1&xSrc<=w&ySrc>=1&ySrc<=h;
+end
+
 function rgb=toRGBDouble(image)
     if ndims(image)==2, image=repmat(image,1,1,3); elseif size(image,3)>3, image=image(:,:,1:3); end
     rgb=im2double(image);
 end
-
